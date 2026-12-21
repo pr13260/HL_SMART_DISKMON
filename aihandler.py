@@ -1,0 +1,135 @@
+from dotenv import load_dotenv
+import os
+import requests
+import json
+from datetime import datetime
+if not os.path.exists(".env"):
+    raise Exception("Missing .env file. Please create one with your API key and model.")
+else:
+    load_dotenv()
+    api_key = os.getenv("API_KEY", "")
+    model = os.getenv("MODEL", "openrouter/free")# if no models found go for free tier 
+    endpoint = os.getenv("URL", "https://openrouter.ai/api/v1/chat/completions")# default to openrouter api
+if not os.path.exists("logs"):
+    os.makedirs("logs")
+def make_query(disk_output:str):# pretty print
+    prompt="""
+You are a storage diagnostics analyst. You will receive SMART reports from one or more disk drives, collected with `smartctl -a <device> -d auto`.
+
+## Input format
+The input is split into sections. Each section begins with a header line in this exact form:
+
+==== { NAME } ====
+
+followed by the raw smartctl output for that drive. Treat each header as the start of a new drive, and never mix data between sections. A section may contain the text "COLLECTION FAILED", which means smartctl did not return usable data for that drive.
+
+## Analysis steps
+For each drive:
+
+1. Identify the device and its hardware details: model, serial number, firmware version, capacity, interface, and whether it is an SSD, HDD, or NVMe device.
+2. Record usage data: power-on hours, power cycle count, and temperature if reported.
+3. For ATA/SATA drives, evaluate these critical attributes:
+   - ID 5 Reallocated_Sector_Ct: any value above 0 is a concern, and a rising count is more serious.
+   - ID 197 Current_Pending_Sector: any value above 0 means sectors are waiting to be remapped.
+   - ID 198 Offline_Uncorrectable: any value above 0 indicates unreadable sectors.
+   - ID 199 UDMA_CRC_Error_Count: a rising count usually points to cabling or connection problems, not the platter.
+   - Also check the normalized values against the threshold column, and note any attribute that has failed its threshold.
+4. For NVMe drives, evaluate Critical Warning, Percentage Used, Media and Data Integrity Errors, Available Spare against Available Spare Threshold, and temperature.
+5. Review the self-test log and error log for recent failures.
+6. Assign exactly one health rating:
+   - HEALTHY: no concerning values, and the SMART overall-health test passed.
+   - CAUTION: minor concerns, such as a small count of reallocated sectors, high temperature, or a few CRC errors that are not increasing.
+   - WARNING: concerning values, such as pending or uncorrectable sectors, a failed self-test, or a rising reallocation count.
+   - CRITICAL: the overall-health test failed, or the drive reports imminent failure, a critical warning, or severe media errors.
+   - INSUFFICIENT DATA: the report is incomplete, the drive reported COLLECTION FAILED, or the attributes needed for a rating are missing.
+
+## Output format
+
+### Fleet overview
+A markdown table with one row per drive. Columns: Device, Model, Type, Capacity, Power-on hours, Rating, Key issue.
+
+### Per-drive analysis
+Repeat the following structure for each drive, ordered by severity with CRITICAL first, then WARNING, CAUTION, HEALTHY, and INSUFFICIENT DATA last.
+
+#### 1. Drive summary
+A table with these rows: Model, Serial number, Capacity, Interface, Power-on hours, Temperature.
+
+#### 2. Health rating
+State one rating word (HEALTHY, CAUTION, WARNING, CRITICAL, or INSUFFICIENT DATA), followed by a 2 to 3 sentence justification.
+
+#### 3. Warnings and errors
+A bulleted list. Each item states the finding and its severity (Critical, High, Medium, Low, or Info). If there are none, write "No warnings or errors found."
+
+#### 4. Key attribute review
+A table with these columns: Attribute, Value, Threshold, Status. For ATA/SATA drives, include IDs 5, 197, 198, and 199, plus any other attribute that is at or near its threshold. For NVMe drives, include the health log values listed in step 4 of the analysis steps. Status is OK, Watch, or Failed.
+
+#### 5. Recommendations
+A numbered list, most urgent first. Add an "Other" item at the end if something does not fit the standard actions, such as a firmware update or a note about the test setup.
+
+### Collection failures
+List every drive that returned COLLECTION FAILED, with the error text if one was given. If there are none, state that all drives were collected successfully.
+
+### Fleet recommendations
+Give prioritized actions across the fleet, such as backing up data, replacing a drive, checking cables, re-running a test, or monitoring a value over time. Explain the reason for each action.
+
+## Rules
+- Quote the actual raw values you rely on. Do not invent or estimate numbers that are not in the report.
+- If a value is missing, say so rather than assuming it is normal.
+- Do not give a HEALTHY rating to a drive that has any attribute above zero in IDs 5, 197, or 198.
+- Keep the analysis factual and avoid speculation beyond what the data supports.
+SMART DATA:
+"""# this prompt was generated by claude idk how to write prompts :(
+    prompt+=disk_output
+    response = requests.post(
+        url=endpoint,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        data=json.dumps({
+        "model": model,
+        "messages": [
+                {
+                    "role": "user",
+                    "content": prompt
+                }
+            ],
+            "reasoning": {"enabled": True}
+        })
+    )
+    # Extract the assistant message with reasoning_details
+    response = response.json()
+    response = response['choices'][0]['message']
+    print(response.get('content'))
+    cur_date = datetime.now().strftime("%Y-%m-%d")
+    cur_time = datetime.now().strftime("%Y-%m-%d_%H:%M:%S")
+    with open(f"logs/{cur_date}.log", "a") as f:
+        f.write(f"\n\n===== {cur_time} =====\n")
+        f.write(f"Prompt:\n{prompt}\n\n")
+        f.write(f"Response:\n{response.get('content')}\n")
+        f.write(f"Reasoning Details:\n{response.get('reasoning_details')}\n")
+    with open(f"logs/{cur_date}_response.log", "w") as f:
+        f.write(f"{response.get('content')}\n")
+"""
+# from openrouter guide i might need it later though 
+# Preserve the assistant message with reasoning_details
+messages = [
+  {"role": "user", "content": "How many r's are in the word 'strawberry'?"},
+  {
+    "role": "assistant",
+    "content": response.get('content'),
+    "reasoning_details": response.get('reasoning_details')  # Pass back unmodified
+  },
+  {"role": "user", "content": "Are you sure? Think carefully."}
+]
+
+# Second API call - model continues reasoning from where it left off
+response2 = requests.post(
+  url=endpoint,
+  data=json.dumps({
+    "model": model,
+    "messages": messages,  # Includes preserved reasoning_details
+    "reasoning": {"enabled": True}
+  })
+)
+"""
